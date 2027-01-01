@@ -1,7 +1,7 @@
 //! Relevés du matériel (toutes les secondes) et de l'activité des outils IA
 //! (toutes les deux secondes), chacun dans son propre fil.
 
-use crate::compteurs::Compteurs;
+use crate::compteurs::{Compteurs, port_ecoute};
 use crate::ia;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -37,7 +37,6 @@ pub enum Niveau {
     Arrete,
     Inactif,
     Actif,
-    Alerte,
 }
 
 #[derive(Clone, Default)]
@@ -68,10 +67,18 @@ pub struct Etat {
     pub wangp_gpu: Option<f32>,
     pub wangp_lance: bool,
     pub wangp_pids: Vec<u32>,
-    pub lmstudio_lance: bool,
     pub wangp: Outil,
     pub forge: Outil,
-    pub lmstudio: Outil,
+    /// Serveurs llama-server détectés (indices pour le fil des outils IA).
+    pub serveurs: Vec<ia::Serveur>,
+    /// Ceux qui répondent, avec leur état.
+    pub llm: Vec<ia::Llm>,
+    /// Port du dernier serveur activé depuis le moniteur.
+    pub llm_choisi: Option<u16>,
+    /// Chargement demandé par le moniteur : serveur, et début. L'effacer l'annule.
+    pub chargement: Option<(u16, std::time::Instant)>,
+    /// Message des fils d'arrière-plan, à afficher une fois.
+    pub message_ia: Option<String>,
     pub duree_rapide_ms: f32,
     pub duree_lente_ms: f32,
 }
@@ -86,10 +93,49 @@ fn nom_affiche(nom: &str, cmd: &[std::ffi::OsString]) -> String {
             return "python (WanGP)".into();
         }
     }
+    // Modèle chargé par un routeur llama-server : on affiche le nom de la variante
+    if n.eq_ignore_ascii_case("llama-server") {
+        if let Some(i) = cmd.iter().position(|a| a == "--alias") {
+            if let Some(alias) = cmd.get(i + 1) {
+                return alias.to_string_lossy().into_owned();
+            }
+        }
+    }
     if n.eq_ignore_ascii_case("vmmem") || n.eq_ignore_ascii_case("vmmemWSL") {
         return "Docker / WSL (vmmem)".into();
     }
     n.to_string()
+}
+
+/// Cherche les serveurs llama-server. Les enfants d'un routeur (un par modèle chargé, sur un
+/// port interne) ne sont pas des serveurs : ils comptent dans la mémoire de leur parent.
+fn detecter_llm(sys: &System, ports: &mut HashMap<u32, u16>) -> Vec<ia::Serveur> {
+    let llama: HashMap<u32, &sysinfo::Process> = sys
+        .processes()
+        .values()
+        .filter(|p| p.name().to_string_lossy().trim_end_matches(".exe").eq_ignore_ascii_case("llama-server"))
+        .map(|p| (p.pid().as_u32(), p))
+        .collect();
+    let parent = |p: &sysinfo::Process| p.parent().map(|x| x.as_u32()).filter(|x| llama.contains_key(x));
+    ports.retain(|pid, _| llama.contains_key(pid));
+    let mut liste = vec![];
+    for (pid, p) in llama.iter().filter(|(_, p)| parent(p).is_none()) {
+        // Port gardé d'une passe à l'autre : la table TCP n'est relue que pour un nouveau serveur.
+        let port = ports.get(pid).copied().or_else(|| port_ecoute(*pid)).or_else(|| {
+            let i = p.cmd().iter().position(|a| a == "--port")?;
+            p.cmd().get(i + 1)?.to_str()?.parse().ok()
+        });
+        let Some(port) = port else { continue };
+        ports.insert(*pid, port);
+        let enfants: u64 = llama.values().filter(|e| parent(e) == Some(*pid)).map(|e| e.memory()).sum();
+        let dossier = p.cmd().first().and_then(|exe| {
+            let noms = std::path::Path::new(exe).ancestors().skip(1).filter_map(|d| d.file_name());
+            noms.map(|n| n.to_string_lossy().into_owned()).find(|n| n != "bin")
+        });
+        liste.push(ia::Serveur { port, dossier: dossier.unwrap_or_default(), ram: p.memory() + enfants });
+    }
+    liste.sort_by_key(|s| s.port);
+    liste
 }
 
 pub fn demarrer(partage: Partage, ctx: egui::Context) {
@@ -111,23 +157,35 @@ pub fn demarrer(partage: Partage, ctx: egui::Context) {
         .name("outils-ia".into())
         .spawn(move || {
             let mut wangp = ia::WanGP::default();
+            let mut garde = ia::Garde::default();
             loop {
-                let (lance, gpu, lm) = {
+                let (lance, gpu, serveurs) = {
                     let e = partage.lock().unwrap();
-                    (e.wangp_lance, e.wangp_gpu, e.lmstudio_lance)
+                    (e.wangp_lance, e.wangp_gpu, e.serveurs.clone())
                 };
                 let w = wangp.lire(lance, gpu);
                 let f = ia::forge();
-                let l = ia::lmstudio(lm);
+                let llm: Vec<ia::Llm> = serveurs.iter().filter_map(ia::lire_llm).collect();
+                ia::memoriser_variantes(&llm);
+                let choisi = partage.lock().unwrap().llm_choisi;
+                // Un serveur muet fausserait l'ordre de chargement observé : la garde passe son tour.
+                let cibles = if llm.len() == serveurs.len() { garde.a_decharger(&llm, choisi) } else { vec![] };
+                let mut message = None;
+                for l in llm.iter().filter(|l| cibles.contains(&l.port)) {
+                    message = Some(match ia::decharger(l.port) {
+                        Ok(()) => format!("Garde automatique : {} déchargé (un seul modèle à la fois)", l.nom),
+                        Err(m) => m,
+                    });
+                }
                 {
                     let mut e = partage.lock().unwrap();
+                    e.llm = llm;
+                    if message.is_some() {
+                        e.message_ia = message;
+                    }
                     let video = w.niveau == Niveau::Actif;
                     e.wangp = w;
                     e.forge = f;
-                    e.lmstudio = l;
-                    if video && e.lmstudio.niveau != Niveau::Arrete {
-                        e.lmstudio.conseil = "à fermer pendant la vidéo".into();
-                    }
                     if video && e.forge.niveau != Niveau::Arrete {
                         e.forge.conseil = "occupe RAM et VRAM".into();
                     }
@@ -145,6 +203,8 @@ pub struct Releveur {
     compteurs: Option<Compteurs>,
     tour: u32,
     lent: Lent,
+    /// Port d'écoute des serveurs LLM déjà trouvés, par PID.
+    ports_llm: HashMap<u32, u16>,
 }
 
 /// Relevés coûteux (liste des processus, mémoire de WSL), faits toutes les 5 s seulement.
@@ -153,7 +213,7 @@ struct Lent {
     processus: Vec<Processus>,
     wangp_lance: bool,
     wangp_pids: Vec<u32>,
-    lmstudio_lance: bool,
+    serveurs: Vec<ia::Serveur>,
     docker_ram: Option<u64>,
     duree_ms: f32,
 }
@@ -166,7 +226,7 @@ impl Releveur {
                 .with_memory(MemoryRefreshKind::everything()),
         )
         .ok()?;
-        Some(Self { nvml: nvml_wrapper::Nvml::init(), sys, compteurs: Compteurs::nouveau(), tour: 0, lent: Lent::default() })
+        Some(Self { nvml: nvml_wrapper::Nvml::init(), sys, compteurs: Compteurs::nouveau(), tour: 0, lent: Lent::default(), ports_llm: HashMap::new() })
     }
 
     pub fn releve(&mut self) -> Etat {
@@ -241,6 +301,7 @@ impl Releveur {
                 }
             }
             self.lent = Self::releve_lent(sys, e.threads, rafraichir, &vram);
+            self.lent.serveurs = detecter_llm(sys, &mut self.ports_llm);
             self.lent.docker_ram = vmmem.or(self.lent.docker_ram);
             self.lent.duree_ms = t0.elapsed().as_secs_f32() * 1000.0;
         }
@@ -248,9 +309,9 @@ impl Releveur {
         e.processus = l.processus;
         e.wangp_lance = l.wangp_lance;
         e.wangp_pids = l.wangp_pids;
+        e.serveurs = l.serveurs;
         // Activité de WanGP estimée par l'utilisation globale du GPU
         e.wangp_gpu = if l.wangp_lance { e.gpu.as_ref().map(|g| g.util as f32) } else { None };
-        e.lmstudio_lance = l.lmstudio_lance;
         e.docker_ram = l.docker_ram;
         e.duree_lente_ms = l.duree_ms;
         e
@@ -290,7 +351,6 @@ impl Releveur {
         if liste.iter().any(|p| p.nom == "python (WanGP)") {
             e.wangp_lance = true;
         }
-        e.lmstudio_lance = liste.iter().any(|p| p.nom.eq_ignore_ascii_case("LM Studio"));
         e.docker_ram = liste
             .iter()
             .find(|p| p.nom.starts_with("Docker / WSL"))
@@ -315,7 +375,10 @@ fn fil_materiel(partage: Partage, ctx: egui::Context) {
             let mut g = partage.lock().unwrap();
             e.wangp = std::mem::take(&mut g.wangp);
             e.forge = std::mem::take(&mut g.forge);
-            e.lmstudio = std::mem::take(&mut g.lmstudio);
+            e.llm = std::mem::take(&mut g.llm);
+            e.llm_choisi = g.llm_choisi;
+            e.chargement = g.chargement;
+            e.message_ia = g.message_ia.take();
             *g = e;
         }
         ctx.request_repaint();
@@ -343,13 +406,18 @@ fn demo() -> Etat {
         processus: vec![
             pr("python (WanGP)", 3.0, Some(100.0), Some(6.9), 10.9),
             pr("Docker / WSL (vmmem)", 1.0, Some(0.0), None, 6.2),
-            pr("LM Studio", 0.0, Some(0.0), Some(0.1), 0.6),
+            pr("qwen4-35b-a3b-libre", 0.0, Some(0.0), None, 17.7),
             pr("Pinokio", 2.0, Some(1.0), Some(0.1), 0.5),
             pr("chrome", 1.0, Some(0.0), Some(0.2), 1.4),
         ],
-        wangp_gpu: Some(100.0), wangp_lance: true, wangp_pids: vec![], lmstudio_lance: true,
+        wangp_gpu: Some(100.0), wangp_lance: true, wangp_pids: vec![],
         wangp: Outil { niveau: Niveau::Actif, progression: Some(0.62), detail: "étape 5/8 · file : 2 tâches · GPU 100 %".into(), etat: "En cours".into(), conseil: String::new(), file: None },
         forge: Outil { niveau: Niveau::Arrete, progression: None, detail: "API non joignable (conteneur arrêté ?)".into(), etat: "Arrêté".into(), conseil: String::new(), file: None },
-        lmstudio: Outil { niveau: Niveau::Inactif, progression: None, detail: "Ouvert · aucun modèle chargé · serveur :1234".into(), etat: "Ouvert (inactif)".into(), conseil: "à fermer pendant la vidéo".into(), file: None },
+        serveurs: vec![],
+        llm: vec![
+            ia::Llm { port: 8090, nom: "gemma-4-26b-a4b-libre".into(), routeur: true, charges: vec![], chargement: false, occupe: Some(false), ram: 0 },
+            ia::Llm { port: 8091, nom: "qwen4-35b-a3b-libre".into(), routeur: true, charges: vec!["qwen4-35b-a3b-libre".into()], chargement: false, occupe: Some(true), ram: go(17.7) },
+        ],
+        llm_choisi: Some(8091), chargement: None, message_ia: None,
     }
 }

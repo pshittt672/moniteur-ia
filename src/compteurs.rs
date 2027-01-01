@@ -1,6 +1,6 @@
 //! Compteurs de performance Windows (PDH) lisibles sans droits administrateur :
 //! zone thermique ACPI (température approximative du processeur) et
-//! utilisation du fichier d'échange.
+//! utilisation du fichier d'échange. Contient aussi la lecture de la table TCP.
 
 #[cfg(windows)]
 mod imp {
@@ -136,3 +136,59 @@ mod imp {
 }
 
 pub use imp::Compteurs;
+
+/// Port TCP (IPv4) sur lequel un processus écoute, joignable depuis 127.0.0.1.
+#[cfg(windows)]
+pub fn port_ecoute(pid: u32) -> Option<u16> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER};
+    const AF_INET: u32 = 2;
+    const TAMPON_TROP_PETIT: u32 = 122; // ERROR_INSUFFICIENT_BUFFER
+    let mut table = vec![0u32; 1024];
+    for _ in 0..4 {
+        let mut taille = (table.len() * 4) as u32;
+        let r = unsafe { GetExtendedTcpTable(table.as_mut_ptr().cast(), &mut taille, 0, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+        match r {
+            0 => return port_dans_table(&table, pid),
+            TAMPON_TROP_PETIT => table.resize(taille as usize / 4 + 256, 0),
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn port_ecoute(_pid: u32) -> Option<u16> {
+    None
+}
+
+/// Table MIB_TCPTABLE_OWNER_PID : nombre de lignes, puis 6 entiers par ligne
+/// (état, adresse locale, port local, adresse distante, port distant, PID).
+fn port_dans_table(table: &[u32], pid: u32) -> Option<u16> {
+    let locales = [[127, 0, 0, 1], [0, 0, 0, 0]].map(u32::from_ne_bytes);
+    table[1..]
+        .chunks_exact(6)
+        .take(table[0] as usize)
+        .find(|l| l[5] == pid && locales.contains(&l[1]))
+        .map(|l| u16::from_be(l[2] as u16))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn table_tcp() {
+        let port = |p: u16| p.to_be() as u32;
+        let (local, autre) = (u32::from_ne_bytes([127, 0, 0, 1]), u32::from_ne_bytes([192, 168, 1, 11]));
+        let t = [2, 2, autre, port(139), 0, 0, 7, 2, local, port(8091), 0, 0, 7, 2, local, port(1), 0, 0, 9];
+        assert_eq!(port_dans_table(&t, 7), Some(8091));
+        assert_eq!(port_dans_table(&t, 9), None); // au-delà du nombre de lignes annoncé
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn port_reel() {
+        let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(port_ecoute(std::process::id()).is_some());
+        drop(s);
+    }
+}

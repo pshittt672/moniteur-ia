@@ -1,5 +1,5 @@
 // Moniteur IA : suivi en temps réel du GPU, de la VRAM, du CPU, de la RAM
-// et de l'activité de WanGP, Forge Neo et LM Studio.
+// et de l'activité de WanGP, Forge Neo et des serveurs LLM locaux.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod compteurs;
@@ -25,12 +25,15 @@ const VERT: Color32 = Color32::from_rgb(0x2e, 0xe8, 0x8a);
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0xb0, 0x20);
 const ROUGE: Color32 = Color32::from_rgb(0xff, 0x4d, 0x6d);
 const VIOLET: Color32 = Color32::from_rgb(0x8a, 0x2b, 0xe2);
+const BLEU: Color32 = Color32::from_rgb(0x2d, 0xb7, 0xff);
 const ROSE: Color32 = Color32::from_rgb(0xff, 0x1f, 0xbf);
 const TAILLE_NORMALE: Vec2 = vec2(1120.0, 660.0);
 const TAILLE_MIN: Vec2 = vec2(820.0, 540.0);
 const TAILLE_COMPACTE: Vec2 = vec2(760.0, 40.0);
-#[cfg(windows)]
+#[cfg(not(test))]
 const SCRIPTS: &str = r"C:\docker\ai-stack\scripts";
+#[cfg(test)] // les tests ne lancent jamais les vrais scripts
+const SCRIPTS: &str = "target/essai-scripts";
 
 fn degrade(t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -93,16 +96,186 @@ fn g(taille: f32) -> FontId {
 // ------------------------------------------------------------------ application
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
+    Llm,
     Video,
     Images,
     Repos,
 }
 
+impl Mode {
+    fn nom(self) -> &'static str {
+        match self {
+            Mode::Llm => "Mode LLM",
+            Mode::Video => "Mode vidéo (WanGP)",
+            Mode::Images => "Mode images (Forge)",
+            Mode::Repos => "Mode repos",
+        }
+    }
+}
+
+/// Temps laissé aux outils pour démarrer ou s'arrêter après un changement de mode.
+const DELAI_MODE: Duration = Duration::from_secs(90);
+
+/// Mode affiché comme actif : pendant ce délai, le dernier cliqué (le temps que les outils démarrent
+/// ou s'arrêtent) ; ensuite, l'état réel, puis le dernier clic si rien ne tourne.
+fn mode_en_cours(dernier: Option<(Mode, Duration)>, forge: bool, wangp: bool, llm: bool) -> Mode {
+    let choix = dernier.map(|(m, _)| m);
+    match dernier {
+        Some((m, age)) if age < DELAI_MODE => m,
+        _ if forge => Mode::Images,
+        _ if wangp || choix == Some(Mode::Video) => Mode::Video,
+        _ if llm || choix == Some(Mode::Llm) => Mode::Llm,
+        _ => Mode::Repos,
+    }
+}
+
+/// Texte du second clic : prévient de ce qui serait interrompu.
+fn confirmation(forge_genere: bool, llm_repond: bool) -> &'static str {
+    match (forge_genere, llm_repond) {
+        (true, true) => "Forge et LLM en cours : interrompre ?",
+        (true, false) => "Forge génère : interrompre ?",
+        (false, true) => "Réponse en cours : interrompre ?",
+        (false, false) => "Cliquer encore pour confirmer",
+    }
+}
+
+/// Outils ouverts qui occupent la VRAM à côté d'un LLM.
+fn outils_gpu(e: &Etat) -> Vec<&'static str> {
+    let wangp = !e.wangp_pids.is_empty() || e.wangp.niveau != Niveau::Arrete;
+    [("Forge Neo", e.forge.niveau != Niveau::Arrete), ("WanGP", wangp)].into_iter().filter(|o| o.1).map(|o| o.0).collect()
+}
+
+/// Texte sous le nom d'un LLM, et s'il s'agit d'une alerte. `retenu` : activé, même si pas encore chargé.
+fn detail_llm(llm: &ia::Llm, e: &Etat, retenu: bool) -> (String, bool) {
+    let debut = e.chargement.filter(|(p, _)| *p == llm.port).map(|(_, t)| t);
+    if llm.chargement || debut.is_some() {
+        return (debut.map_or("Chargement…".into(), |t| format!("Chargement… {} s", t.elapsed().as_secs())), false);
+    }
+    let mut morceaux = vec![];
+    if llm.charges.is_empty() {
+        morceaux.push(match retenu {
+            true if e.wangp.niveau == Niveau::Actif => "Prêt · se chargera à la première question (WanGP génère)".into(),
+            true if !e.wangp_pids.is_empty() => "Prêt · se chargera à la première question (WanGP ouvert)".into(),
+            true => "Prêt · se chargera à la première question".into(),
+            false => "Déchargé".into(),
+        });
+    } else {
+        let outils = outils_gpu(e);
+        if !outils.is_empty() {
+            morceaux.push(format!("Partage la VRAM avec {} · cliquez sur Mode LLM", outils.join(" et ")));
+        }
+        if llm.dechargeable() && e.llm.iter().any(|l| l.port != llm.port && l.dechargeable()) {
+            morceaux.push("Plusieurs modèles en mémoire".into());
+            if e.llm_choisi.is_none() {
+                morceaux.push("désactivez-en un".into());
+            }
+        }
+    }
+    let alerte = !llm.charges.is_empty() && !morceaux.is_empty();
+    if !llm.charges.is_empty() {
+        morceaux.push(if llm.occupe == Some(true) { "Répond" } else { "Chargé" }.into());
+        let variantes = llm.charges.join(", ");
+        if variantes != llm.nom {
+            morceaux.push(variantes);
+        }
+        morceaux.push(format!("{} Go de RAM", go(llm.ram)));
+    }
+    if !llm.routeur {
+        morceaux.push("lecture seule".into());
+    }
+    (morceaux.join(" · "), alerte)
+}
+
+/// Lance une commande sans fenêtre de console, sans attendre sa fin.
+fn lancer_cache(commande: &mut std::process::Command) -> std::io::Result<()> {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(commande, 0x0800_0000); // CREATE_NO_WINDOW
+    commande.spawn().map(|_| ())
+}
+
+/// Un WanGP au travail, ou dont la file n'est pas vide ou pas lisible, n'est jamais arrêté.
+fn wangp_reste(e: &Etat) -> bool {
+    !e.wangp_pids.is_empty() && (e.wangp.niveau == Niveau::Actif || e.wangp_gpu.unwrap_or(0.0) >= 30.0 || e.wangp.file != Some(0))
+}
+
+/// Après un clic sur Mode LLM : Forge Neo ou un WanGP inactif n'ont pas fini de s'arrêter.
+fn liberation(e: &Etat) -> bool {
+    e.forge.niveau != Niveau::Arrete || (!e.wangp_pids.is_empty() && !wangp_reste(e))
+}
+
+/// Attend qu'une condition soit vraie, avec une limite. Faux si la limite est atteinte ou le chargement annulé.
+fn attendre(limite: u64, annule: &dyn Fn() -> bool, condition: &dyn Fn() -> bool) -> bool {
+    let debut = Instant::now();
+    while !condition() {
+        if annule() || debut.elapsed() > Duration::from_secs(limite) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    !annule()
+}
+
+/// Charge le modèle du serveur `port` une fois la mémoire libérée : autres LLM, Forge Neo et WanGP.
+/// S'arrête dès que `chargement` ne contient plus `jeton` (Désactiver, autre modèle ou autre mode).
+fn charger_llm(partage: &Partage, jeton: (u16, Instant), nom: &str, autres: &[u16]) {
+    let port = jeton.0;
+    let annule = || partage.lock().unwrap().chargement != Some(jeton);
+    let demande = std::cell::Cell::new(false);
+    let charger = || -> Result<(), String> {
+        for p in autres {
+            ia::decharger(*p)?;
+        }
+        if !attendre(30, &annule, &|| autres.iter().all(|p| ia::est_vide(*p))) {
+            return Err("Échec : l'autre modèle est encore en mémoire".into());
+        }
+        if !attendre(60, &annule, &|| outils_gpu(&partage.lock().unwrap()).is_empty()) {
+            return Err("Échec : Forge Neo ou WanGP est encore ouvert".into());
+        }
+        let Some(id) = ia::demander_chargement(port)? else { return Ok(()) };
+        demande.set(true);
+        // « unloaded » juste après la demande : le serveur ne l'a peut-être pas encore prise en compte
+        let debut = Instant::now();
+        let fini = || ia::etat_variante(port, &id).is_some_and(|etat| etat != "loading" && (etat != "unloaded" || debut.elapsed() > Duration::from_secs(4)));
+        if !attendre(180, &annule, &fini) {
+            return Err(format!("Échec : {id} n'est pas chargé après 3 minutes"));
+        }
+        if ia::etat_variante(port, &id).as_deref() == Some("unloaded") {
+            return Err(format!("Échec du chargement de {id} (voir le journal du serveur)"));
+        }
+        Ok(())
+    };
+    let resultat = charger();
+    let mut e = partage.lock().unwrap();
+    if e.chargement == Some(jeton) {
+        e.chargement = None;
+        e.message_ia = Some(match resultat {
+            Ok(()) => format!("{nom} chargé en {} s", jeton.1.elapsed().as_secs()),
+            Err(m) => {
+                e.llm_choisi = e.llm_choisi.filter(|c| *c != port);
+                m
+            }
+        });
+        return;
+    }
+    // Annulé : on libère la mémoire, sauf si un nouveau chargement du même serveur a pris le relais.
+    let relais = e.chargement.is_some_and(|(p, _)| p == port);
+    drop(e);
+    if demande.get() && !relais {
+        for _ in 0..20 {
+            if ia::est_vide(port) {
+                break;
+            }
+            let _ = ia::decharger(port);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
 struct App {
     etat: Partage,
-    premier_plan: bool,
     compact: bool,
-    confirmation: Option<(Mode, Instant)>,
+    /// Bouton (identifiant) en attente du second clic.
+    confirmation: Option<(String, Instant)>,
     /// Dernier mode lancé depuis le moniteur, et quand.
     dernier_choix: Option<(Mode, Instant)>,
     message: Option<(String, Instant)>,
@@ -114,48 +287,151 @@ struct App {
 }
 
 impl App {
-    fn lancer_mode(&mut self, mode: Mode, e: &Etat) {
-        // Mode repos : arrêt de Forge (script mode vidéo) et de WanGP seulement s'il est inactif.
-        let wangp_inactif = !e.wangp_pids.is_empty()
-            && e.wangp.niveau != Niveau::Actif
-            && e.wangp_gpu.unwrap_or(0.0) < 30.0
-            && e.wangp.file == Some(0);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let fichier = match mode {
-                Mode::Video | Mode::Repos => "mode-video.ps1",
-                Mode::Images => "mode-images.ps1",
-            };
-            if mode == Mode::Repos && wangp_inactif {
-                for pid in &e.wangp_pids {
-                    let _ = std::process::Command::new("taskkill.exe")
-                        .args(["/T", "/F", "/PID", &pid.to_string()])
-                        .creation_flags(0x0800_0000)
-                        .spawn();
+    /// Décharge les modèles des serveurs indiqués, hors du fil d'affichage.
+    fn decharger_llm(&self, ports: Vec<u16>) {
+        let partage = self.etat.clone();
+        std::thread::spawn(move || {
+            for port in ports {
+                if let Err(m) = ia::decharger(port) {
+                    partage.lock().unwrap().message_ia = Some(m);
                 }
             }
-            let chemin = std::path::Path::new(SCRIPTS).join(fichier);
-            let r = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
-                .arg(&chemin)
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                .spawn();
-            let texte = match (r, mode) {
-                (Ok(_), Mode::Video) => "Mode vidéo lancé : arrêt de Forge et libération de la RAM…".to_string(),
-                (Ok(_), Mode::Images) => "Mode images lancé : démarrage de Forge Neo…".to_string(),
-                (Ok(_), Mode::Repos) if wangp_inactif => "Mode repos : arrêt de Forge Neo et de WanGP (inactif)…".to_string(),
-                (Ok(_), Mode::Repos) if e.wangp_pids.is_empty() => "Mode repos : arrêt de Forge Neo…".to_string(),
-                (Ok(_), Mode::Repos) => "Mode repos : Forge arrêté ; WanGP laissé ouvert (travail en cours ou file non lisible)".to_string(),
-                (Err(e), _) => format!("Impossible de lancer {fichier} : {e}"),
+        });
+    }
+
+    fn en_attente(&self, id: &str) -> bool {
+        self.confirmation.as_ref().is_some_and(|(i, _)| i == id)
+    }
+
+    /// Premier clic : demande confirmation. Second clic : renvoie true.
+    fn confirmer(&mut self, id: &str) -> bool {
+        if self.en_attente(id) {
+            self.confirmation = None;
+            return true;
+        }
+        self.confirmation = Some((id.into(), Instant::now()));
+        false
+    }
+
+    /// Ligne d'un serveur LLM : état et, en mode LLM seulement, un bouton « Activer » ou « Désactiver ».
+    fn ligne_llm(&mut self, ui: &egui::Ui, r: Rect, llm: &ia::Llm, e: &Etat, mode_llm: bool) {
+        let p = ui.painter();
+        // Activé, et aucun autre mode demandé depuis
+        let retenu = e.llm_choisi == Some(llm.port) && self.dernier_choix.is_some_and(|(m, _)| m == Mode::Llm);
+        let charge = !llm.charges.is_empty() || e.chargement.is_some_and(|(p, _)| p == llm.port);
+        let autres: Vec<&ia::Llm> = e.llm.iter().filter(|l| l.port != llm.port && l.dechargeable()).collect();
+        let repond = llm.occupe == Some(true);
+        let liberation = mode_llm && liberation(e);
+        let (detail, alerte) = if liberation { ("Libération de la mémoire…".into(), false) } else { detail_llm(llm, e, retenu) };
+        let couleur = if alerte {
+            ROUGE
+        } else if repond {
+            VERT
+        } else if charge {
+            ORANGE
+        } else {
+            Color32::from_gray(0x9a)
+        };
+        p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0_f32, Color32::from_gray(0x33)));
+        let cy = r.center().y;
+        p.circle_filled(pos2(r.left() + 10.0, cy), 6.0, couleur);
+
+        let mut x = r.right();
+        if llm.routeur && mode_llm && !liberation {
+            let (libelle, second_clic) = if charge || retenu {
+                ("Désactiver", confirmation(false, repond))
+            } else {
+                ("Activer", confirmation(false, autres.iter().any(|l| l.occupe == Some(true))))
             };
-            self.message = Some((texte, Instant::now()));
+            let id = format!("{libelle}-{}", llm.port);
+            let attente = self.en_attente(&id);
+            let texte = if attente { second_clic } else { libelle };
+            let (clic, l) = pastille(ui, x, cy - 13.0, texte, attente, &id);
+            x -= l + 8.0;
+            if clic && self.confirmer(&id) {
+                if libelle == "Activer" {
+                    self.etat.lock().unwrap().llm_choisi = Some(llm.port);
+                    // Forge est déjà arrêté : sans cela, ce bouton n'est pas affiché
+                    self.lancer_mode(Mode::Llm, &Etat { llm_choisi: Some(llm.port), ..e.clone() }, false);
+                } else {
+                    {
+                        let mut partage = self.etat.lock().unwrap();
+                        partage.llm_choisi = e.llm_choisi.filter(|c| *c != llm.port);
+                        partage.chargement = partage.chargement.filter(|(p, _)| *p != llm.port);
+                    }
+                    // On reste en mode LLM, pour pouvoir activer un autre modèle
+                    if !self.dernier_choix.is_some_and(|(m, _)| m == Mode::Llm) {
+                        self.dernier_choix = Some((Mode::Llm, Instant::now()));
+                    }
+                    let suite = if charge { "déchargement demandé" } else { "choix annulé" };
+                    self.decharger_llm(vec![llm.port]); // sans effet si rien n'est chargé
+                    self.message = Some((format!("{} : {suite}", llm.nom), Instant::now()));
+                }
+            }
         }
-        #[cfg(not(windows))]
-        {
-            let _ = (mode, wangp_inactif);
-            self.message = Some(("Disponible sous Windows uniquement".into(), Instant::now()));
+        let gauche = r.left() + 30.0;
+        let place = (x - gauche).max(0.0);
+        p.text(pos2(gauche, cy), Align2::LEFT_BOTTOM, tronquer(p, &llm.nom, g(14.0), place), g(14.0), TEXTE);
+        p.text(pos2(gauche, cy + 2.0), Align2::LEFT_TOP, tronquer(p, &detail, f(12.0), place), f(12.0), if alerte { ROUGE } else { DOUX });
+    }
+
+    /// Passe dans un mode : chacun met les autres à l'arrêt, sauf un WanGP au travail.
+    /// `script` : lancer le script qui démarre ou arrête Forge.
+    fn lancer_mode(&mut self, mode: Mode, e: &Etat, script: bool) {
+        self.dernier_choix = Some((mode, Instant::now()));
+        let mut etapes: Vec<String> = vec![];
+        if script && App::scripts_presents() {
+            let fichier = if mode == Mode::Images { "mode-images.ps1" } else { "mode-video.ps1" };
+            let chemin = std::path::Path::new(SCRIPTS).join(fichier);
+            let mut commande = std::process::Command::new("powershell.exe");
+            commande.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"]).arg(&chemin);
+            etapes.push(match lancer_cache(&mut commande) {
+                Err(err) => format!("impossible de lancer {fichier} ({err})"),
+                Ok(()) if mode == Mode::Images => "démarrage de Forge Neo".into(),
+                Ok(()) => "arrêt de Forge Neo".into(),
+            });
         }
+        if mode != Mode::Video && !e.wangp_pids.is_empty() {
+            if e.wangp.niveau == Niveau::Actif || e.wangp_gpu.unwrap_or(0.0) >= 30.0 {
+                etapes.push("WanGP génère : il sera laissé en marche".into());
+            } else if !wangp_reste(e) {
+                for pid in &e.wangp_pids {
+                    let _ = lancer_cache(std::process::Command::new("taskkill.exe").args(["/T", "/F", "/PID", &pid.to_string()]));
+                }
+                etapes.push("arrêt de WanGP (inactif)".into());
+            } else {
+                etapes.push("WanGP laissé ouvert (file non vide ou non lisible)".into());
+            }
+        }
+        if mode == Mode::Llm {
+            etapes.push(match e.llm.iter().find(|l| e.llm_choisi == Some(l.port)) {
+                Some(l) if l.charges.is_empty() => {
+                    let autres: Vec<u16> = e.llm.iter().filter(|a| a.port != l.port && a.dechargeable()).map(|a| a.port).collect();
+                    if wangp_reste(e) {
+                        self.etat.lock().unwrap().chargement = None;
+                        self.decharger_llm(autres);
+                        format!("{} se chargera à la première question", l.nom)
+                    } else {
+                        let (partage, jeton, nom) = (self.etat.clone(), (l.port, Instant::now()), l.nom.clone());
+                        partage.lock().unwrap().chargement = Some(jeton);
+                        std::thread::spawn(move || charger_llm(&partage, jeton, &nom, &autres));
+                        format!("chargement de {}", l.nom)
+                    }
+                }
+                Some(l) if l.chargement => format!("chargement de {} en cours", l.nom),
+                Some(l) => format!("{} est prêt", l.nom),
+                None if e.llm.iter().any(|l| l.dechargeable()) => "désactivez l'un des modèles chargés".into(),
+                None => "choisissez un modèle avec Activer".into(),
+            });
+        } else {
+            self.etat.lock().unwrap().chargement = None;
+            let ports: Vec<u16> = e.llm.iter().filter(|l| l.dechargeable()).map(|l| l.port).collect();
+            if !ports.is_empty() {
+                self.decharger_llm(ports);
+                etapes.push("déchargement des LLM".into());
+            }
+        }
+        self.message = Some((format!("{} : {}", mode.nom(), etapes.join(" · ")), Instant::now()));
     }
 
     fn scripts_presents() -> bool {
@@ -183,16 +459,8 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(TAILLE_MIN));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(TAILLE_NORMALE));
-            self.appliquer_niveau(ctx);
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
         }
-    }
-
-    fn appliquer_niveau(&self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.premier_plan {
-            WindowLevel::AlwaysOnTop
-        } else {
-            WindowLevel::Normal
-        }));
     }
 }
 
@@ -355,7 +623,6 @@ fn ligne_outil(p: &egui::Painter, r: Rect, nom: &str, o: &Outil, separateur: boo
     let cy = r.center().y;
     let couleur = match o.niveau {
         Niveau::Actif => VERT,
-        Niveau::Alerte => ORANGE,
         Niveau::Inactif => Color32::from_gray(0x9a),
         Niveau::Arrete => Color32::from_gray(0x55),
     };
@@ -376,7 +643,7 @@ fn ligne_outil(p: &egui::Painter, r: Rect, nom: &str, o: &Outil, separateur: boo
     }
     let detail = tronquer(p, &o.detail, f(12.0), barre.width());
     p.text(pos2(barre.left(), cy + 3.0), Align2::LEFT_TOP, detail, f(12.0), DOUX);
-    let couleur_etat = if o.niveau == Niveau::Alerte { ORANGE } else if o.niveau == Niveau::Arrete { DOUX } else { TEXTE };
+    let couleur_etat = if o.niveau == Niveau::Arrete { DOUX } else { TEXTE };
     let xe = r.right();
     if o.conseil.is_empty() {
         p.text(pos2(xe, cy), Align2::RIGHT_CENTER, &o.etat, f(12.5), couleur_etat);
@@ -409,66 +676,61 @@ impl App {
 
         // Barre supérieure
         p.text(pos2(tout.left(), tout.top() + 13.0), Align2::LEFT_CENTER, "MONITEUR IA", g(16.0), TEXTE);
-        let sous = match &self.message {
-            Some((m, t)) if t.elapsed() < Duration::from_secs(6) => m.clone(),
-            _ => "actualisation 1 s".into(),
-        };
-        p.text(pos2(tout.left() + 122.0, tout.top() + 13.0), Align2::LEFT_CENTER, sous, f(13.0), DOUX);
         let mut x = tout.right();
         let (clic, l) = pastille(ui, x, tout.top(), "Mode compact", false, "compact");
         if clic {
             self.basculer_compact(&ctx);
         }
         x -= l + 10.0;
-        let (clic, l) = pastille(ui, x, tout.top(), "Toujours au premier plan", self.premier_plan, "dessus");
-        if clic {
-            self.premier_plan = !self.premier_plan;
-            self.appliquer_niveau(&ctx);
-        }
-        x -= l + 10.0;
-        if App::scripts_presents() {
-            if let Some((_, t)) = self.confirmation {
-                if t.elapsed() > Duration::from_secs(4) {
-                    self.confirmation = None;
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(500));
-                }
+        if let Some((_, t)) = &self.confirmation {
+            if t.elapsed() > Duration::from_secs(4) {
+                self.confirmation = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(500));
             }
-            // Mode en cours :
-            // 1. pendant 90 s après un clic, le mode choisi (le temps que Forge démarre ou s'arrête) ;
-            // 2. ensuite, l'état réel : Forge en marche → images ; WanGP lancé → vidéo ;
-            //    rien de lancé → vidéo si c'est le dernier mode choisi (Forge arrêté, prêt pour WanGP), sinon repos.
-            let forge_marche = e.forge.niveau != Niveau::Arrete;
-            let wangp_marche = !e.wangp_pids.is_empty() || e.wangp.niveau != Niveau::Arrete;
-            let choix = self.dernier_choix.map(|(m, _)| m);
-            let mode_en_cours = match self.dernier_choix {
-                Some((m, t)) if t.elapsed() < Duration::from_secs(90) => m,
-                _ if forge_marche => Mode::Images,
-                _ if wangp_marche => Mode::Video,
-                _ if choix == Some(Mode::Video) => Mode::Video,
-                _ => Mode::Repos,
-            };
-            for (mode, libelle, id) in [(Mode::Repos, "Mode repos", "repos"), (Mode::Images, "Mode images (Forge)", "images"), (Mode::Video, "Mode vidéo (WanGP)", "video")] {
-                let attente = self.confirmation.is_some_and(|(m, _)| m == mode);
-                let texte = if attente { "Cliquer encore pour confirmer" } else { libelle };
-                let fond = (mode == mode_en_cours && !attente).then(|| match mode {
-                    Mode::Repos => (VERT, FOND),
-                    Mode::Images => (VIOLET, TEXTE),
-                    Mode::Video => (ORANGE, FOND),
-                });
-                let (clic, l) = pastille_coloree(ui, x, tout.top(), texte, attente, fond, id);
-                if clic {
-                    if attente {
-                        self.confirmation = None;
-                        self.dernier_choix = Some((mode, Instant::now()));
-                        self.lancer_mode(mode, e);
-                    } else {
-                        self.confirmation = Some((mode, Instant::now()));
+        }
+        let scripts = App::scripts_presents();
+        let actif = mode_en_cours(
+            self.dernier_choix.map(|(m, t)| (m, t.elapsed())),
+            e.forge.niveau != Niveau::Arrete,
+            !e.wangp_pids.is_empty() || e.wangp.niveau != Niveau::Arrete,
+            e.llm.iter().any(|l| !l.charges.is_empty()),
+        );
+        // De droite à gauche
+        for mode in [Mode::Repos, Mode::Video, Mode::Images, Mode::Llm] {
+            if !scripts && (mode != Mode::Llm || e.llm.is_empty()) {
+                continue;
+            }
+            let id = mode.nom();
+            let attente = self.en_attente(id);
+            let second_clic = confirmation(
+                mode != Mode::Images && e.forge.niveau == Niveau::Actif,
+                mode != Mode::Llm && e.llm.iter().any(|l| l.routeur && l.occupe == Some(true)),
+            );
+            let texte = if attente { second_clic } else { id };
+            let fond = (mode == actif && !attente).then(|| match mode {
+                Mode::Llm => (BLEU, FOND),
+                Mode::Video => (ORANGE, FOND),
+                Mode::Images => (VIOLET, TEXTE),
+                Mode::Repos => (VERT, FOND),
+            });
+            let (clic, l) = pastille_coloree(ui, x, tout.top(), texte, attente, fond, id);
+            if clic && self.confirmer(id) {
+                let mut e = e.clone();
+                if mode == Mode::Llm && e.chargement.is_none() {
+                    // Le modèle déjà en mémoire est gardé ; sinon, rien n'est chargé avant « Activer »
+                    let charges: Vec<u16> = e.llm.iter().filter(|l| l.dechargeable()).map(|l| l.port).collect();
+                    if charges.len() < 2 {
+                        e.llm_choisi = charges.first().copied();
+                        self.etat.lock().unwrap().llm_choisi = e.llm_choisi;
                     }
                 }
-                x -= l + 10.0;
+                self.lancer_mode(mode, &e, true);
             }
+            x -= l + 10.0;
         }
+        let place = (x - tout.left() - 122.0).max(0.0);
+        p.text(pos2(tout.left() + 122.0, tout.top() + 13.0), Align2::LEFT_CENTER, tronquer(&p, "actualisation 1 s", f(13.0), place), f(13.0), DOUX);
 
         // Cartes du haut
         let haut = tout.top() + 40.0;
@@ -535,11 +797,21 @@ impl App {
         let gauche = Rect::from_min_max(pos2(tout.left(), bas_y), pos2(tout.left() + tout.width() * 0.55 - 5.0, tout.bottom()));
         p.rect_filled(gauche, CornerRadius::same(6), CARTE);
         p.text(gauche.min + vec2(16.0, 14.0), Align2::LEFT_TOP, "ACTIVITÉ IA", g(17.0), TEXTE);
+        if let Some((m, _)) = self.message.as_ref().filter(|(_, t)| t.elapsed() < Duration::from_secs(8)) {
+            let m = tronquer(&p, m, f(12.5), gauche.width() - 146.0);
+            let couleur = if m.starts_with("Échec") { ROUGE } else { TEXTE };
+            p.text(gauche.min + vec2(130.0, 17.0), Align2::LEFT_TOP, m, f(12.5), couleur);
+        }
         let zone = Rect::from_min_max(gauche.min + vec2(16.0, 46.0), gauche.max - vec2(16.0, 8.0));
-        let h = zone.height() / 3.0;
-        for (i, (nom, o)) in [("WanGP", &e.wangp), ("Forge Neo", &e.forge), ("LM Studio", &e.lmstudio)].iter().enumerate() {
-            let r = Rect::from_min_size(pos2(zone.left(), zone.top() + i as f32 * h), vec2(zone.width(), h));
-            ligne_outil(&p, r, nom, o, i > 0);
+        // shortcut: quatre serveurs LLM affichés au plus, prévoir un défilement au-delà
+        let llm = &e.llm[..e.llm.len().min(4)];
+        let h = zone.height() / (2 + llm.len().max(1)) as f32;
+        let ligne = |i: usize| Rect::from_min_size(pos2(zone.left(), zone.top() + i as f32 * h), vec2(zone.width(), h));
+        for (i, (nom, o)) in [("WanGP", &e.wangp), ("Forge Neo", &e.forge)].iter().enumerate() {
+            ligne_outil(&p, ligne(i), nom, o, i > 0);
+        }
+        for (i, l) in llm.iter().enumerate() {
+            self.ligne_llm(ui, ligne(2 + i), l, e, actif == Mode::Llm);
         }
 
         // Processus
@@ -612,7 +884,7 @@ impl App {
         }
         morceau("RAM", format!("{}/{}", go(e.ram_util), go(e.ram_total)), "88,8/88,8", TEXTE);
         morceau("CPU", format!("{:.0} %", e.cpu), "100 %", TEXTE);
-        let actif = [("WanGP", &e.wangp), ("Forge", &e.forge), ("LM", &e.lmstudio)]
+        let actif = [("WanGP", &e.wangp), ("Forge", &e.forge)]
             .into_iter()
             .find(|(_, o)| o.niveau == Niveau::Actif);
         if let Some((nom, o)) = actif {
@@ -658,7 +930,13 @@ impl App {
 
 impl egui_software_backend::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _rendu: &mut egui_software_backend::SoftwareBackend) {
-        let e = self.etat.lock().unwrap().clone();
+        let e = {
+            let mut partage = self.etat.lock().unwrap();
+            if let Some(m) = partage.message_ia.take() {
+                self.message = Some((m, Instant::now()));
+            }
+            partage.clone()
+        };
         if std::mem::take(&mut self.compact_au_demarrage) {
             self.basculer_compact(ui.ctx());
         }
@@ -725,15 +1003,19 @@ fn diagnostic() {
         let _ = writeln!(t, "CPU {:.0} % ({} threads), temp. zone {:?}", e.cpu, e.threads, e.cpu_temp);
         let _ = writeln!(t, "RAM {} / {} Go, échange {:?} Go, Docker/WSL {:?} Go", go(e.ram_util), go(e.ram_total), e.echange_util.map(go), e.docker_ram.map(go));
         let _ = writeln!(t, "Durée des relevés : rapide {:.1} ms (chaque seconde), lent {:.1} ms (toutes les 5 s)", e.duree_rapide_ms, e.duree_lente_ms);
-        let _ = writeln!(t, "WanGP lancé : {}, GPU global : {:?}, LM Studio lancé : {}", e.wangp_lance, e.wangp_gpu, e.lmstudio_lance);
+        let _ = writeln!(t, "WanGP lancé : {}, GPU global : {:?}", e.wangp_lance, e.wangp_gpu);
         let _ = writeln!(t, "\nProcessus top :");
         for p in &e.processus {
             let _ = writeln!(t, "  {} : CPU {:.1} %, VRAM {:?} Go, RAM {} Go", p.nom, p.cpu, p.vram.map(go), go(p.ram));
         }
         let f = ia::forge();
         let _ = writeln!(t, "\nForge Neo : {} | {}", f.etat, f.detail);
-        let l = ia::lmstudio(e.lmstudio_lance);
-        let _ = writeln!(t, "LM Studio : {} | {}", l.etat, l.detail);
+        for s in &e.serveurs {
+            let _ = match ia::lire_llm(s) {
+                Some(l) => writeln!(t, "{} (:{}) : routeur {}, en mémoire {:?}, requête en cours {:?}, RAM {} Go", l.nom, l.port, l.routeur, l.charges, l.occupe, go(l.ram)),
+                None => writeln!(t, "llama-server :{} ({}) : ne répond pas", s.port, s.dossier),
+            };
+        }
         let w = ia::WanGP::default().lire(e.wangp_lance, e.wangp_gpu);
         let _ = writeln!(t, "WanGP : {} | {}\n", w.etat, w.detail);
     }
@@ -765,6 +1047,292 @@ fn main() {
         charger_polices(&ctx);
         let etat: Partage = Arc::new(Mutex::new(Etat::default()));
         mesures::demarrer(etat.clone(), ctx.clone());
-        App { etat, premier_plan: false, compact: false, confirmation: None, dernier_choix: None, message: None, compact_au_demarrage, position_a_restaurer: None, largeur_compacte: 0.0 }
+        App { etat, compact: false, confirmation: None, dernier_choix: None, message: None, compact_au_demarrage, position_a_restaurer: None, largeur_compacte: 0.0 }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mode_affiche() {
+        let recent = |m| Some((m, Duration::from_secs(5)));
+        let ancien = |m| Some((m, Duration::from_secs(91)));
+        // Le clic récent l'emporte sur tout
+        assert!(mode_en_cours(recent(Mode::Llm), true, true, false) == Mode::Llm);
+        // Puis l'état réel : Forge, WanGP, LLM
+        assert!(mode_en_cours(ancien(Mode::Llm), true, true, true) == Mode::Images);
+        assert!(mode_en_cours(ancien(Mode::Repos), false, true, true) == Mode::Video);
+        assert!(mode_en_cours(None, false, false, true) == Mode::Llm);
+        // Rien ne tourne : dernier clic vidéo ou LLM, sinon repos
+        assert!(mode_en_cours(ancien(Mode::Video), false, false, true) == Mode::Video);
+        assert!(mode_en_cours(ancien(Mode::Llm), false, false, false) == Mode::Llm);
+        assert!(mode_en_cours(ancien(Mode::Images), false, false, false) == Mode::Repos);
+    }
+
+    /// Faux routeur à un modèle ; transmet les ordres reçus (« load a », « unload a »).
+    /// État : « loaded », « unloaded », ou un nombre de lectures avant la fin du chargement.
+    /// Un modèle nommé « casse » ne se charge jamais.
+    fn faux_routeur(modele: &'static str, etat: &str) -> (u16, std::sync::mpsc::Receiver<String>, Arc<Mutex<String>>) {
+        use std::io::{Read, Write};
+        let ecoute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = ecoute.local_addr().unwrap().port();
+        let (envoi, reception) = std::sync::mpsc::channel();
+        let etat = Arc::new(Mutex::new(etat.to_string()));
+        let partage = etat.clone();
+        std::thread::spawn(move || {
+            for flux in ecoute.incoming() {
+                let (mut flux, mut tampon) = (flux.unwrap(), [0u8; 4096]);
+                let n = flux.read(&mut tampon).unwrap();
+                let requete = String::from_utf8_lossy(&tampon[..n]).into_owned();
+                let mut etat = etat.lock().unwrap();
+                for (ordre, suite) in [("unload", "unloaded"), ("load", "3")] {
+                    if requete.starts_with(&format!("POST /models/{ordre} ")) {
+                        assert!(requete.ends_with(&format!(r#"{{"model":"{modele}"}}"#)));
+                        let _ = envoi.send(format!("{ordre} {modele}"));
+                        *etat = suite.into();
+                    }
+                }
+                let valeur = match etat.parse::<u32>() {
+                    Ok(0) => {
+                        *etat = if modele == "casse" { "unloaded" } else { "loaded" }.into();
+                        etat.clone()
+                    }
+                    Ok(n) => {
+                        *etat = (n - 1).to_string();
+                        "loading".into()
+                    }
+                    Err(_) => etat.clone(),
+                };
+                let corps = format!(r#"{{"data":[{{"id":"{modele}","status":{{"value":"{valeur}"}}}}]}}"#);
+                write!(flux, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{corps}").unwrap();
+            }
+        });
+        (port, reception, partage)
+    }
+
+    #[test]
+    fn chargement_llm() {
+        let attente = Duration::from_secs(10);
+        let lancer = |port: u16, nom: &str, autres: Vec<u16>| {
+            let jeton = (port, Instant::now());
+            let partage: Partage = Arc::new(Mutex::new(Etat { chargement: Some(jeton), llm_choisi: Some(port), ..Default::default() }));
+            let (p, nom) = (partage.clone(), nom.to_string());
+            (partage, std::thread::spawn(move || charger_llm(&p, jeton, &nom, &autres)))
+        };
+        // Réussite : l'autre est déchargé d'abord
+        let ((port_a, recu_a, _), (port_b, recu_b, etat_b)) = (faux_routeur("a", "loaded"), faux_routeur("b", "unloaded"));
+        let (partage, fil) = lancer(port_b, "b", vec![port_a]);
+        fil.join().unwrap();
+        assert_eq!((recu_a.recv_timeout(attente).unwrap(), recu_b.recv_timeout(attente).unwrap()), ("unload a".into(), "load b".into()));
+        assert_eq!(*etat_b.lock().unwrap(), "loaded");
+        let e = partage.lock().unwrap().clone();
+        assert!(e.message_ia.unwrap().starts_with("b chargé en "));
+        assert_eq!((e.llm_choisi, e.chargement), (Some(port_b), None));
+
+        // Forge encore ouvert : le chargement attend son arrêt
+        let (port, recu, _) = faux_routeur("d", "unloaded");
+        let jeton = (port, Instant::now());
+        let partage: Partage = Arc::new(Mutex::new(Etat { chargement: Some(jeton), ..Default::default() }));
+        partage.lock().unwrap().forge.niveau = Niveau::Inactif;
+        let p = partage.clone();
+        let fil = std::thread::spawn(move || charger_llm(&p, jeton, "d", &[]));
+        assert!(recu.recv_timeout(Duration::from_millis(1200)).is_err());
+        partage.lock().unwrap().forge.niveau = Niveau::Arrete;
+        assert_eq!(recu.recv_timeout(attente).unwrap(), "load d");
+        fil.join().unwrap();
+
+        // Déjà chargé : aucune demande
+        lancer(port_b, "b", vec![]).1.join().unwrap();
+        assert!(recu_b.try_recv().is_err());
+
+        // Échec : message, et le choix est oublié
+        let (port, _recu, _) = faux_routeur("casse", "unloaded");
+        let (partage, fil) = lancer(port, "casse", vec![]);
+        fil.join().unwrap();
+        let e = partage.lock().unwrap().clone();
+        assert!(e.message_ia.unwrap().starts_with("Échec du chargement de casse"));
+        assert_eq!((e.llm_choisi, e.chargement), (None, None));
+
+        // Annulation pendant le chargement : le modèle est déchargé, sans message
+        let (port, recu, etat) = faux_routeur("c", "unloaded");
+        let (partage, fil) = lancer(port, "c", vec![]);
+        assert_eq!(recu.recv_timeout(attente).unwrap(), "load c");
+        *etat.lock().unwrap() = "1000".into();
+        partage.lock().unwrap().chargement = None;
+        fil.join().unwrap();
+        assert_eq!(recu.recv_timeout(attente).unwrap(), "unload c");
+        assert!(partage.lock().unwrap().message_ia.is_none());
+    }
+
+    #[test]
+    fn boutons_llm() {
+        let ((port_a, recu_a, _), (port_b, recu_b, etat_b)) = (faux_routeur("a", "loaded"), faux_routeur("b", "loaded"));
+        let llm = |port, nom: &str| ia::Llm { port, nom: nom.into(), routeur: true, charges: vec![nom.into()], chargement: false, occupe: Some(false), ram: 0 };
+        let etat = Arc::new(Mutex::new(Etat { llm: vec![llm(port_a, "a"), llm(port_b, "b")], ..Default::default() }));
+        let mut app = App { etat: etat.clone(), compact: false, confirmation: None, dernier_choix: None, message: None, compact_au_demarrage: false, position_a_restaurer: None, largeur_compacte: 0.0 };
+        let ctx = egui::Context::default();
+        charger_polices(&ctx);
+        let image = |app: &mut App, events: Vec<egui::Event>| {
+            let entree = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, TAILLE_NORMALE)), events, ..Default::default() };
+            let e = etat.lock().unwrap().clone();
+            let _ = ctx.run_ui(entree, |ui| app.vue_complete(ui, &e));
+        };
+        let cliquer = |app: &mut App, id: String| {
+            // Deux images : un libellé qui vient de changer déplace les boutons
+            image(app, vec![]);
+            image(app, vec![]);
+            let pos = ctx.read_response(Id::new(&id)).expect("bouton absent").rect.center();
+            image(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                image(app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+        };
+        let attente = Duration::from_secs(5);
+        // Faux mode-video.ps1 : il laisse une trace de son passage
+        let trace = std::path::Path::new(SCRIPTS).join("trace.txt");
+        std::fs::create_dir_all(SCRIPTS).unwrap();
+        std::fs::write(std::path::Path::new(SCRIPTS).join("mode-video.ps1"), "Set-Content \"$PSScriptRoot\\trace.txt\" vu").unwrap();
+        let _ = std::fs::remove_file(&trace);
+        let script_lance = |delai: Duration| {
+            let debut = Instant::now();
+            while debut.elapsed() < delai {
+                if std::fs::remove_file(&trace).is_ok() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+
+        let charger = |a: bool, b: bool| {
+            let mut e = etat.lock().unwrap();
+            e.llm[0].charges = if a { vec!["a".into()] } else { vec![] };
+            e.llm[1].charges = if b { vec!["b".into()] } else { vec![] };
+        };
+        // Bouton affiché sur une ligne ; il doit être seul
+        let bouton = |app: &mut App, port: u16| {
+            image(app, vec![]);
+            image(app, vec![]);
+            let vus: Vec<_> = ["Activer", "Désactiver"].into_iter().filter(|l| ctx.read_response(Id::new(format!("{l}-{port}"))).is_some()).collect();
+            assert!(vus.len() < 2, "un seul bouton par ligne");
+            vus.first().copied().unwrap_or("aucun")
+        };
+
+        // Désactiver b : rien au premier clic, déchargement de b seul au second
+        cliquer(&mut app, format!("Désactiver-{port_b}"));
+        assert!(app.en_attente(&format!("Désactiver-{port_b}")));
+        assert!(recu_b.recv_timeout(Duration::from_millis(300)).is_err());
+        cliquer(&mut app, format!("Désactiver-{port_b}"));
+        assert_eq!(recu_b.recv_timeout(attente).unwrap(), "unload b");
+        assert!(recu_a.try_recv().is_err());
+
+        // Désactiver le dernier modèle laisse en mode LLM : on peut en activer un autre
+        charger(false, false);
+        assert_eq!((bouton(&mut app, port_a), bouton(&mut app, port_b)), ("Activer", "Activer"));
+
+        // Activer b : a est déchargé, b est retenu et se charge, et le moniteur passe en mode LLM
+        charger(true, false);
+        assert_eq!((bouton(&mut app, port_a), bouton(&mut app, port_b)), ("Désactiver", "Activer"));
+        cliquer(&mut app, format!("Activer-{port_b}"));
+        cliquer(&mut app, format!("Activer-{port_b}"));
+        assert_eq!(recu_a.recv_timeout(attente).unwrap(), "unload a");
+        assert_eq!(recu_b.recv_timeout(attente).unwrap(), "load b");
+        assert_eq!(bouton(&mut app, port_b), "Désactiver", "b se charge");
+        let fin = |port: u16| {
+            assert!(attendre(10, &|| false, &|| etat.lock().unwrap().chargement.is_none()), "chargement de :{port} sans fin");
+        };
+        fin(port_b);
+        assert_eq!(*etat_b.lock().unwrap(), "loaded");
+        assert_eq!(app.etat.lock().unwrap().llm_choisi, Some(port_b));
+        assert!(app.dernier_choix.is_some_and(|(m, _)| m == Mode::Llm));
+        assert!(!script_lance(Duration::from_secs(1)), "Forge est arrêté : script inutile");
+
+        // b est retenu mais déchargé entre-temps : Désactiver annule le choix
+        charger(false, false);
+        assert_eq!((bouton(&mut app, port_a), bouton(&mut app, port_b)), ("Activer", "Désactiver"));
+        cliquer(&mut app, format!("Désactiver-{port_b}"));
+        cliquer(&mut app, format!("Désactiver-{port_b}"));
+        assert_eq!(app.etat.lock().unwrap().llm_choisi, None);
+        assert_eq!(bouton(&mut app, port_b), "Activer");
+        // Le faux routeur, lui, est resté chargé : il reçoit donc une demande ici
+        assert_eq!(recu_b.recv_timeout(attente).unwrap(), "unload b");
+
+        // Forge en marche, b chargé à côté : pas de bouton hors du mode LLM
+        etat.lock().unwrap().forge.niveau = Niveau::Inactif;
+        charger(false, true);
+        *etat_b.lock().unwrap() = "loaded".into();
+        app.dernier_choix = None;
+        assert_eq!((bouton(&mut app, port_a), bouton(&mut app, port_b)), ("aucun", "aucun"));
+        // Mode LLM : Forge est arrêté, b est gardé ; les boutons attendent l'arrêt de Forge
+        cliquer(&mut app, Mode::Llm.nom().into());
+        assert!(!script_lance(Duration::from_millis(500)), "rien avant le second clic");
+        cliquer(&mut app, Mode::Llm.nom().into());
+        assert!(script_lance(Duration::from_secs(20)));
+        assert_eq!(app.etat.lock().unwrap().llm_choisi, Some(port_b));
+        assert_eq!((bouton(&mut app, port_a), bouton(&mut app, port_b)), ("aucun", "aucun"));
+        etat.lock().unwrap().forge.niveau = Niveau::Arrete;
+        assert_eq!((bouton(&mut app, port_a), bouton(&mut app, port_b)), ("Activer", "Désactiver"));
+        assert!(recu_b.try_recv().is_err(), "b reste en mémoire");
+
+        // Mode repos : tout est déchargé, et les boutons disparaissent
+        cliquer(&mut app, Mode::Repos.nom().into());
+        cliquer(&mut app, Mode::Repos.nom().into());
+        assert_eq!(recu_b.recv_timeout(attente).unwrap(), "unload b");
+        assert!(script_lance(Duration::from_secs(20)));
+        charger(false, false);
+        assert_eq!((bouton(&mut app, port_a), bouton(&mut app, port_b)), ("aucun", "aucun"));
+
+        // Mode LLM sans modèle chargé : les boutons apparaissent, rien ne se charge tout seul
+        cliquer(&mut app, Mode::Llm.nom().into());
+        cliquer(&mut app, Mode::Llm.nom().into());
+        assert!(script_lance(Duration::from_secs(20)));
+        assert_eq!((bouton(&mut app, port_a), bouton(&mut app, port_b)), ("Activer", "Activer"));
+        let e = etat.lock().unwrap().clone();
+        assert_eq!((e.llm_choisi, e.chargement), (None, None));
+        assert!(recu_a.try_recv().is_err() && recu_b.try_recv().is_err());
+
+        // WanGP génère : il reste ouvert, et rien n'est chargé à côté de lui
+        {
+            let mut e = etat.lock().unwrap();
+            (e.wangp_pids, e.wangp.niveau, e.llm_choisi) = (vec![0], Niveau::Actif, None);
+        }
+        cliquer(&mut app, format!("Activer-{port_a}"));
+        cliquer(&mut app, format!("Activer-{port_a}"));
+        {
+            let mut e = etat.lock().unwrap();
+            assert_eq!((e.llm_choisi, e.chargement), (Some(port_a), None));
+            (e.wangp_pids, e.wangp.niveau) = (vec![], Niveau::Arrete);
+        }
+
+    }
+
+    #[test]
+    fn confirmation_et_partage_vram() {
+        assert_eq!(confirmation(true, false), "Forge génère : interrompre ?");
+        assert_eq!(confirmation(false, true), "Réponse en cours : interrompre ?");
+        assert_eq!(confirmation(false, false), "Cliquer encore pour confirmer");
+
+        let charge = ia::Llm { port: 1, nom: "a".into(), routeur: true, charges: vec!["a".into()], chargement: false, occupe: Some(false), ram: 0 };
+        let vide = ia::Llm { charges: vec![], ..charge.clone() };
+        let mut e = Etat::default();
+        assert_eq!(detail_llm(&charge, &e, false), ("Chargé · 0,0 Go de RAM".into(), false));
+        assert_eq!(detail_llm(&vide, &e, true).0, "Prêt · se chargera à la première question");
+        let variante = ia::Llm { charges: vec!["a-reflexion".into()], occupe: Some(true), ..charge.clone() };
+        assert_eq!(detail_llm(&variante, &e, true).0, "Répond · a-reflexion · 0,0 Go de RAM");
+        e.chargement = Some((1, Instant::now()));
+        assert_eq!(detail_llm(&vide, &e, true).0, "Chargement… 0 s");
+        e.chargement = None;
+        assert_eq!(detail_llm(&ia::Llm { chargement: true, ..charge.clone() }, &e, false).0, "Chargement…");
+        e.llm = vec![charge.clone(), ia::Llm { port: 2, ..charge.clone() }];
+        assert!(detail_llm(&charge, &e, false).0.starts_with("Plusieurs modèles en mémoire · désactivez-en un"));
+        e.llm.clear();
+        e.forge.niveau = Niveau::Inactif;
+        assert_eq!(detail_llm(&charge, &e, false), ("Partage la VRAM avec Forge Neo · cliquez sur Mode LLM · Chargé · 0,0 Go de RAM".into(), true));
+        assert_eq!(detail_llm(&vide, &e, false), ("Déchargé".into(), false));
+        e.wangp_pids = vec![1];
+        assert!(detail_llm(&charge, &e, false).0.starts_with("Partage la VRAM avec Forge Neo et WanGP"));
+        e.forge.niveau = Niveau::Arrete;
+        assert!(detail_llm(&charge, &e, false).0.starts_with("Partage la VRAM avec WanGP"));
+    }
 }
