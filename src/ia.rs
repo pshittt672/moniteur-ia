@@ -237,9 +237,31 @@ pub struct Garde {
     premier: Option<u16>,
     /// Relevés consécutifs sans requête, pour chaque serveur à décharger.
     calme: HashMap<u16, u32>,
+    /// Dernier choix vu, et modèles déjà chargés à ce moment-là : ils sont en cours de déchargement.
+    choix_vu: Option<u16>,
+    restants: Vec<u16>,
 }
 
 impl Garde {
+    /// Choix à retenir : si le modèle choisi n'est plus en mémoire et qu'un autre vient de se charger
+    /// (question posée dans une autre application), c'est cet autre qui devient le choix.
+    pub fn suivre(&mut self, llm: &[Llm], choisi: Option<u16>, chargement: bool) -> Option<u16> {
+        let charges: Vec<u16> = llm.iter().filter(|l| l.dechargeable()).map(|l| l.port).collect();
+        let port = choisi?;
+        if chargement || self.choix_vu != choisi {
+            self.choix_vu = choisi;
+            self.restants = charges;
+        } else if charges.contains(&port) {
+            self.restants.clear();
+        } else {
+            self.restants.retain(|p| charges.contains(p));
+            if let Some(autre) = charges.into_iter().find(|p| !self.restants.contains(p)) {
+                self.choix_vu = Some(autre);
+            }
+        }
+        self.choix_vu
+    }
+
     /// Serveurs à décharger maintenant. Attend deux relevés sans requête, et s'abstient
     /// si l'activité ou l'ordre de chargement est inconnu.
     pub fn a_decharger(&mut self, llm: &[Llm], choisi: Option<u16>) -> Vec<u16> {
@@ -379,6 +401,39 @@ mod tests {
         memoriser_variantes(&[l("m-vision", false)]);
         memoriser_variantes(&[l("m", true)]);
         assert_eq!(derniere_variante(9).as_deref(), Some("m-vision"));
+    }
+
+    #[test]
+    fn choix_suit_le_modele_utilise() {
+        let etat = |a: bool, b: bool| [(1, a), (2, b)].map(|(port, charge)| Llm {
+            port, nom: "m".into(), routeur: true, charges: if charge { vec!["m".into()] } else { vec![] },
+            chargement: false, occupe: Some(false), ram: 0,
+        });
+        // 1 activé et chargé, puis déchargé au profit de 2 par une autre application
+        let mut g = Garde::default();
+        assert_eq!(g.suivre(&etat(true, false), Some(1), false), Some(1));
+        assert_eq!(g.suivre(&etat(false, false), Some(1), false), Some(1), "rien d'autre en mémoire");
+        assert_eq!(g.suivre(&etat(false, true), Some(1), false), Some(2));
+        // 1 revient sans être choisi : la garde le décharge, et garde le modèle utilisé
+        assert_eq!(g.suivre(&etat(true, true), Some(2), false), Some(2));
+        assert!(g.a_decharger(&etat(true, true), Some(2)).is_empty());
+        assert_eq!(g.a_decharger(&etat(true, true), Some(2)), [1]);
+        // Les deux chargés un moment, puis seulement 2 : il devient le choix
+        let mut g = Garde::default();
+        for (e, attendu) in [(etat(true, false), 1), (etat(true, true), 1), (etat(false, true), 2)] {
+            assert_eq!(g.suivre(&e, Some(1), false), Some(attendu));
+        }
+        // Activer 1 : 2 est encore en mémoire, le choix ne bouge pas
+        let mut g = Garde::default();
+        for (e, chargement) in [(etat(false, true), true), (etat(false, true), true), (etat(false, false), true), (etat(true, false), false)] {
+            assert_eq!(g.suivre(&e, Some(1), chargement), Some(1));
+        }
+        // Activer 1 pendant que WanGP génère : 2 se décharge, 1 attend ; si 2 est rappelé ensuite, il devient le choix
+        let mut g = Garde::default();
+        for (e, attendu) in [(etat(false, true), 1), (etat(false, true), 1), (etat(false, false), 1), (etat(false, true), 2)] {
+            assert_eq!(g.suivre(&e, Some(1), false), Some(attendu));
+        }
+        assert_eq!(Garde::default().suivre(&etat(false, true), None, false), None);
     }
 
     #[test]

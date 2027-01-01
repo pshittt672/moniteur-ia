@@ -167,7 +167,13 @@ pub fn demarrer(partage: Partage, ctx: egui::Context) {
                 let f = ia::forge();
                 let llm: Vec<ia::Llm> = serveurs.iter().filter_map(ia::lire_llm).collect();
                 ia::memoriser_variantes(&llm);
-                let choisi = partage.lock().unwrap().llm_choisi;
+                let choisi = {
+                    let mut e = partage.lock().unwrap();
+                    if llm.len() == serveurs.len() {
+                        e.llm_choisi = garde.suivre(&llm, e.llm_choisi, e.chargement.is_some());
+                    }
+                    e.llm_choisi
+                };
                 // Un serveur muet fausserait l'ordre de chargement observé : la garde passe son tour.
                 let cibles = if llm.len() == serveurs.len() { garde.a_decharger(&llm, choisi) } else { vec![] };
                 let mut message = None;

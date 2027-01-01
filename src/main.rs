@@ -316,9 +316,12 @@ impl App {
     /// Ligne d'un serveur LLM : état et, en mode LLM seulement, un bouton « Activer » ou « Désactiver ».
     fn ligne_llm(&mut self, ui: &egui::Ui, r: Rect, llm: &ia::Llm, e: &Etat, mode_llm: bool) {
         let p = ui.painter();
-        // Activé, et aucun autre mode demandé depuis
-        let retenu = e.llm_choisi == Some(llm.port) && self.dernier_choix.is_some_and(|(m, _)| m == Mode::Llm);
-        let charge = !llm.charges.is_empty() || e.chargement.is_some_and(|(p, _)| p == llm.port);
+        let en_memoire = |l: &ia::Llm| !l.charges.is_empty() || e.chargement.is_some_and(|(p, _)| p == l.port);
+        let charge = en_memoire(llm);
+        // Activé, sans autre mode demandé depuis ni autre modèle en mémoire
+        let retenu = e.llm_choisi == Some(llm.port)
+            && self.dernier_choix.is_some_and(|(m, _)| m == Mode::Llm)
+            && !e.llm.iter().any(|l| l.port != llm.port && en_memoire(l));
         let autres: Vec<&ia::Llm> = e.llm.iter().filter(|l| l.port != llm.port && l.dechargeable()).collect();
         let repond = llm.occupe == Some(true);
         let liberation = mode_llm && liberation(e);
@@ -1257,6 +1260,11 @@ mod tests {
         assert_eq!(bouton(&mut app, port_b), "Activer");
         // Le faux routeur, lui, est resté chargé : il reçoit donc une demande ici
         assert_eq!(recu_b.recv_timeout(attente).unwrap(), "unload b");
+
+        // a activé, puis déchargé au profit de b par une autre application : un seul « Désactiver »
+        etat.lock().unwrap().llm_choisi = Some(port_a);
+        charger(false, true);
+        assert_eq!((bouton(&mut app, port_a), bouton(&mut app, port_b)), ("Activer", "Désactiver"));
 
         // Forge en marche, b chargé à côté : pas de bouton hors du mode LLM
         etat.lock().unwrap().forge.niveau = Niveau::Inactif;
